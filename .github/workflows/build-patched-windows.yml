@@ -1,0 +1,190 @@
+name: Build Patched Windows Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: 'Upstream ref to build: "latest-release" (Devolutions/UniGetUI latest release tag), "fork-head" (this branch HEAD), or any Devolutions/UniGetUI tag/branch/SHA'
+        required: false
+        default: 'latest-release'
+        type: string
+      patch_revision:
+        description: '4th version digit for this patched build (e.g. 1 -> 2027.1.0.1)'
+        required: false
+        default: '1'
+        type: string
+      min_avalonia_version:
+        description: 'Minimum Avalonia version (bumps if upstream is older)'
+        required: false
+        default: '12.2.2'
+        type: string
+      publish_release:
+        description: 'Publish GitHub Release (with UniGetUI.Installer.x64.exe and index.json for UniGetUI pkgFeed)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+  NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}/.nuget/http-cache
+
+jobs:
+  build-windows-x64:
+    name: Build Patched Windows x64 (NativeAOT + Inno Setup)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout fork (workflow and patch files)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: Resolve target upstream ref and version
+        id: resolve
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $requested = '${{ inputs.upstream_ref }}'.Trim()
+          if ([string]::IsNullOrWhiteSpace($requested)) { $requested = 'latest-release' }
+          $patchRev = '${{ inputs.patch_revision }}'.Trim()
+          if ($patchRev -notmatch '^\d+$') { throw "patch_revision must be a non-negative integer, got '$patchRev'." }
+
+          if ($requested -eq 'fork-head') {
+            $sourceDir = (Resolve-Path "fork").Path
+            $tagRaw = (gh release list --repo Devolutions/UniGetUI --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName').Trim()
+            $baseThree = ($tagRaw -replace '^[vV]', '') -replace '-.*$', ''
+            $stampVersion = "$baseThree.$patchRev"
+            $releaseTag = "v$baseThree-dc8.$patchRev"
+            $upstreamRef = "fork-head ($(git -C fork rev-parse --short HEAD))"
+          } else {
+            if ($requested -eq 'latest-release') {
+              $resolvedRef = (gh release list --repo Devolutions/UniGetUI --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName').Trim()
+              if ([string]::IsNullOrWhiteSpace($resolvedRef)) { throw "Could not resolve latest release from Devolutions/UniGetUI." }
+            } else {
+              $resolvedRef = $requested
+            }
+
+            Write-Host "Checking out Devolutions/UniGetUI @ $resolvedRef..."
+            $sourceDir = Join-Path $PWD "upstream-src"
+            git clone --depth 1 --branch $resolvedRef https://github.com/Devolutions/UniGetUI.git $sourceDir
+            if ($LASTEXITCODE -ne 0) {
+              # Fall back to cloning default branch and fetching commit SHA
+              git clone --depth 1 https://github.com/Devolutions/UniGetUI.git $sourceDir
+              git -C $sourceDir fetch --depth 1 origin $resolvedRef
+              git -C $sourceDir checkout $resolvedRef
+            }
+
+            if ($resolvedRef -match '^[vV]?(\d+\.\d+\.\d+)') {
+              $baseThree = $Matches[1]
+            } else {
+              $coreData = Get-Content (Join-Path $sourceDir "src/UniGetUI.Core.Data/CoreData.cs") -Raw
+              if ($coreData -match 'VersionName\s*=\s*"(\d+\.\d+\.\d+)') {
+                $baseThree = $Matches[1]
+              } else {
+                $baseThree = "2027.1.0"
+              }
+            }
+            $stampVersion = "$baseThree.$patchRev"
+            $releaseTag = "v$baseThree-dc8.$patchRev"
+            $upstreamRef = "$resolvedRef ($(git -C $sourceDir rev-parse --short HEAD))"
+          }
+
+          Write-Host "source_dir=$sourceDir"
+          Write-Host "upstream_ref=$upstreamRef"
+          Write-Host "stamp_version=$stampVersion"
+          Write-Host "release_tag=$releaseTag"
+
+          echo "source_dir=$sourceDir" >> $env:GITHUB_OUTPUT
+          echo "upstream_ref=$upstreamRef" >> $env:GITHUB_OUTPUT
+          echo "stamp_version=$stampVersion" >> $env:GITHUB_OUTPUT
+          echo "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: ${{ steps.resolve.outputs.source_dir }}/global.json
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          echo "C:\Program Files (x86)\Inno Setup 6" >> $env:GITHUB_PATH
+
+      - name: Build patched NativeAOT installer and Installer Feeds index
+        shell: pwsh
+        run: |
+          & (Join-Path $PWD "fork/scripts/build-patched-windows.ps1") `
+            -SourceDir '${{ steps.resolve.outputs.source_dir }}' `
+            -PatchFile (Join-Path $PWD "fork/patches/avalonia-dc8.patch") `
+            -StampVersion '${{ steps.resolve.outputs.stamp_version }}' `
+            -MinAvaloniaVersion '${{ inputs.min_avalonia_version }}' `
+            -Platform x64 `
+            -OutputDir (Join-Path $PWD "release-out")
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: unigetui-patched-${{ steps.resolve.outputs.stamp_version }}-win-x64
+          path: |
+            release-out/UniGetUI.Installer.x64.exe
+            release-out/index.json
+            release-out/UniGetUI.x64.zip
+            release-out/*.png
+            fork/patches/avalonia-dc8.patch
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.resolve.outputs.release_tag }}'
+          $ver = '${{ steps.resolve.outputs.stamp_version }}'
+          $upRef = '${{ steps.resolve.outputs.upstream_ref }}'
+          $minAv = '${{ inputs.min_avalonia_version }}'
+
+          $notes = @(
+            "Patched Windows x64 NativeAOT build of UniGetUI based on ``Devolutions/UniGetUI`` ($upRef)."
+            ""
+            "### What is changed"
+            "- Ensures Avalonia is at least ``$minAv`` (includes [AvaloniaUI/Avalonia#23220](https://github.com/AvaloniaUI/Avalonia/pull/23220))."
+            "- Applies ``patches/avalonia-dc8.patch`` (Windows-only port of [dotnet-campus/Avalonia#8](https://github.com/dotnet-campus/Avalonia/pull/8) + [#11](https://github.com/dotnet-campus/Avalonia/pull/11)) to ``Avalonia.Base`` so Skia/ANGLE/D3D11 GPU resources are released when UniGetUI hides to the tray."
+            "- Related issues: [Devolutions/UniGetUI#6084](https://github.com/Devolutions/UniGetUI/issues/6084), [AvaloniaUI/Avalonia#19122](https://github.com/AvaloniaUI/Avalonia/issues/19122)."
+            ""
+            "### Install / custom UniGetUI feed"
+            "- **Direct install:** run ``UniGetUI.Installer.x64.exe`` (unsigned Inno Setup build with the same ``AppId``; installs in place over ``C:\Program Files\UniGetUI``)."
+            "- **UniGetUI Installer packages feed:** this release includes ``index.json`` alongside ``UniGetUI.Installer.x64.exe``, so ``https://github.com/${{ github.repository }}/releases/latest/download/`` works as a ``pkgFeed`` in ``%ProgramData%\Devolutions\UniGetUI\SoftwareCatalog.json`` with ``""allowUnsignedPackages"": true``."
+          ) -join "`n"
+
+          $notesPath = Join-Path $PWD "release-notes.md"
+          Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8NoBOM
+
+          # Collect release assets
+          $assets = @(
+            (Join-Path $PWD "release-out/UniGetUI.Installer.x64.exe"),
+            (Join-Path $PWD "release-out/index.json"),
+            (Join-Path $PWD "release-out/UniGetUI.x64.zip"),
+            (Join-Path $PWD "fork/patches/avalonia-dc8.patch")
+          )
+          Get-ChildItem -LiteralPath (Join-Path $PWD "release-out") -File |
+            Where-Object { $_.Extension -in @(".png", ".ico", ".jpg") } |
+            ForEach-Object { $assets += $_.FullName }
+
+          # Update existing release if tag already exists, else create new release
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag --repo ${{ github.repository }} *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($exists) {
+            gh release upload $tag @assets --clobber --repo ${{ github.repository }}
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --latest --title "UniGetUI $ver (Avalonia GPU tray fix)" --notes-file $notesPath --repo ${{ github.repository }}
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            gh release create $tag @assets --latest --title "UniGetUI $ver (Avalonia GPU tray fix)" --notes-file $notesPath --repo ${{ github.repository }}
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
