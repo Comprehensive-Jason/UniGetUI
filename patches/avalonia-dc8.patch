@@ -1,0 +1,70 @@
+diff --git a/src/Avalonia.Base/Rendering/Composition/Server/ServerCompositor.cs b/src/Avalonia.Base/Rendering/Composition/Server/ServerCompositor.cs
+index be6a751..ebd1cae 100644
+--- a/src/Avalonia.Base/Rendering/Composition/Server/ServerCompositor.cs
++++ b/src/Avalonia.Base/Rendering/Composition/Server/ServerCompositor.cs
+@@ -264,18 +264,25 @@ namespace Avalonia.Rendering.Composition.Server
+             {
+                 if (!RenderInterface.IsReady)
+                     return true;
+-                RenderInterface.EnsureValidBackendContext();
+-                ExecuteServerJobs(_receivedJobQueue);
+-
+-                foreach (var t in _activeTargets)
++                if (_activeTargets.Count == 0 && RenderInterface.CanReleaseToReduceMemory)
+                 {
+-                    t.Update(compositorGlobalPassesElapsed);
+-                    t.Render();
++                    RenderInterface.Release();
+                 }
++                else
++                {
++                    RenderInterface.EnsureValidBackendContext();
++                    ExecuteServerJobs(_receivedJobQueue);
+ 
+-                VisualReadbackUpdatePass();
+-                
+-                ExecuteServerJobs(_receivedPostTargetJobQueue);
++                    foreach (var t in _activeTargets)
++                    {
++                        t.Update(compositorGlobalPassesElapsed);
++                        t.Render();
++                    }
++
++                    VisualReadbackUpdatePass();
++
++                    ExecuteServerJobs(_receivedPostTargetJobQueue);
++                }
+             }
+             catch (Exception e) when(RT_OnContextLostExceptionFilterObserver(e) && catchExceptions)
+             {
+diff --git a/src/Avalonia.Base/Rendering/PlatformRenderInterfaceContextManager.cs b/src/Avalonia.Base/Rendering/PlatformRenderInterfaceContextManager.cs
+index 8e3d382..a269a4e 100644
+--- a/src/Avalonia.Base/Rendering/PlatformRenderInterfaceContextManager.cs
++++ b/src/Avalonia.Base/Rendering/PlatformRenderInterfaceContextManager.cs
+@@ -96,4 +96,26 @@ internal class PlatformRenderInterfaceContextManager
+         _backend?.Dispose();
+         _backend = null;
+     }
++
++    public bool CanReleaseToReduceMemory => OperatingSystem.IsWindows();
++
++    public void Release()
++    {
++        if (_backend != null || _gpuContext != null)
++        {
++            if (_backend != null)
++            {
++                _backend.Dispose();
++                _backend = null;
++            }
++
++            if (_gpuContext != null)
++            {
++                _gpuContext?.Dispose();
++                _gpuContext = null;
++            }
++
++            ContextDisposed?.Invoke();
++        }
++    }
+ }
