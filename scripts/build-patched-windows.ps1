@@ -235,15 +235,23 @@ try {
     $feedExe = Join-Path $feedDir "UniGetUI.Installer.$Platform.exe"
     Copy-Item -LiteralPath $installerExe -Destination $feedExe -Force
 
+    # Place official app icon alongside installer so pkg-index references it consistently.
+    $srcIcon = Join-Path $SourceDir "src/SharedAssets/Assets/Images/icon.png"
+    if (Test-Path -LiteralPath $srcIcon) {
+        Copy-Item -LiteralPath $srcIcon -Destination (Join-Path $feedDir "UniGetUI.Installer.$Platform.png") -Force
+    }
+
     $manifest = [ordered]@{
-        id            = "Comprehensive-Jason.UniGetUI"
-        name          = "UniGetUI"
-        version       = $StampVersion
-        architectures = @($Platform)
-        uninstallKey  = "{889610CC-4337-4BDB-AC3B-4F21806C0BDE}_is1"
-        displayName   = "UniGetUI"
-        publisher     = "Devolutions Inc."
-        scope         = "machine"
+        id                 = "Comprehensive-Jason.UniGetUI"
+        name               = "UniGetUI (fork)"
+        version            = $StampVersion
+        architectures      = @($Platform)
+        uninstallKey       = "{889610CC-4337-4BDB-AC3B-4F21806C0BDE}_is1"
+        displayName        = "UniGetUI"
+        publisher          = "Devolutions Inc."
+        installArguments   = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NoVCRedist /NoEdgeWebView /NoWinGet /NoRedirectionGuard /NoDesktopShortcut"
+        uninstallArguments = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+        scope              = "machine"
     }
     $manifestPath = Join-Path $feedDir "UniGetUI.Installer.$Platform.json"
     $manifest | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $manifestPath -Encoding utf8NoBOM
@@ -261,7 +269,7 @@ try {
     Write-Host "Generated index.json:" -ForegroundColor Green
     Get-Content -LiteralPath $indexPath
 
-    # Copy any icon file pkg-index may have written alongside index.json
+    # Copy any icon file alongside index.json into OutputDir
     Get-ChildItem -LiteralPath $feedDir -File | Where-Object { $_.Extension -in @(".png", ".ico", ".jpg") } | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $OutputDir $_.Name) -Force
     }

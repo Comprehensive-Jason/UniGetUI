@@ -1,17 +1,32 @@
 name: Build Patched Windows Installer
 
+# Builds a Windows x64 NativeAOT installer with Avalonia >= 12.2.2 patched to release GPU/ANGLE
+# resources when hidden to tray (dotnet-campus/Avalonia#8 + #11). Nothing is published unless the
+# pre-publish test updates the official UniGetUI release to our build through UniGetUI itself.
+# Once a day, checks Devolutions/UniGetUI for a newer official release and builds on top of it.
+
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'patches/**'
+      - 'scripts/build-patched-windows.ps1'
+      - 'scripts/test-fork-self-update.ps1'
+      - '.github/workflows/build-patched-windows.yml'
+  schedule:
+    - cron: '37 14 * * *'
   workflow_dispatch:
     inputs:
       upstream_ref:
-        description: 'Upstream ref to build: "latest-release" (Devolutions/UniGetUI latest release tag), "fork-head" (this branch HEAD), or any Devolutions/UniGetUI tag/branch/SHA'
+        description: 'Upstream ref: "latest-release" (Devolutions/UniGetUI latest release), "fork-head", or any Devolutions/UniGetUI tag/branch/SHA'
         required: false
         default: 'latest-release'
         type: string
       patch_revision:
-        description: '4th version digit for this patched build (e.g. 1 -> 2027.1.0.1)'
+        description: 'Optional 4th version digit (leave blank to auto-increment past existing releases for that upstream version)'
         required: false
-        default: '1'
+        default: ''
         type: string
       min_avalonia_version:
         description: 'Minimum Avalonia version (bumps if upstream is older)'
@@ -19,93 +34,151 @@ on:
         default: '12.2.2'
         type: string
       publish_release:
-        description: 'Publish GitHub Release (with UniGetUI.Installer.x64.exe and index.json for UniGetUI pkgFeed)'
+        description: 'Publish GitHub Release (with UniGetUI.Installer.x64.exe and index.json) after self-update test passes'
         required: false
         default: true
         type: boolean
 
+concurrency:
+  group: build-patched-windows
+
 permissions:
-  contents: write
+  contents: read
 
 env:
   NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
   NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}/.nuget/http-cache
 
 jobs:
-  build-windows-x64:
-    name: Build Patched Windows x64 (NativeAOT + Inno Setup)
+  resolve:
+    name: Resolve version and check upstream
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # to keep the daily schedule enabled past 60 days without commits
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      upstream_ref: ${{ steps.plan.outputs.upstream_ref }}
+      base_version: ${{ steps.plan.outputs.base_version }}
+      stamp_version: ${{ steps.plan.outputs.stamp_version }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      min_avalonia_version: ${{ steps.plan.outputs.min_avalonia_version }}
+      publish_release: ${{ steps.plan.outputs.publish_release }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Keep daily schedule enabled
+        if: github.event_name == 'schedule'
+        run: gh workflow enable build-patched-windows.yml
+
+      - name: Decide version and whether to build
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          requested="${{ inputs.upstream_ref }}"
+          [[ -z "$requested" ]] && requested="latest-release"
+
+          min_av="${{ inputs.min_avalonia_version }}"
+          [[ -z "$min_av" ]] && min_av="12.2.2"
+
+          pub="${{ inputs.publish_release }}"
+          [[ -z "$pub" ]] && pub="true"
+
+          latest_tag=$(gh release list --repo Devolutions/UniGetUI --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName')
+          if [[ -z "$latest_tag" ]]; then
+            echo "::error::Could not resolve latest release from Devolutions/UniGetUI"
+            exit 1
+          fi
+
+          if [[ "$requested" == "latest-release" ]]; then
+            resolved_ref="$latest_tag"
+          else
+            resolved_ref="$requested"
+          fi
+
+          if [[ "$resolved_ref" =~ ^[vV]?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            base_ver="${BASH_REMATCH[1]}"
+          else
+            base_ver="${latest_tag#v}"
+            base_ver="${base_ver%%-*}"
+          fi
+
+          # Find highest existing patch revision for this base version (v<base>-dc8.<N>)
+          existing=$(gh release list --repo "${{ github.repository }}" --limit 200 --json tagName --jq '.[].tagName' \
+            | grep -E "^v${base_ver//./\\.}-dc8\.[0-9]+$" \
+            | sort -V | tail -1 || true)
+
+          if [[ "${{ github.event_name }}" == "schedule" && -n "$existing" ]]; then
+            echo "Nothing to do: $existing is already published for upstream $latest_tag."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          patch_rev="${{ inputs.patch_revision }}"
+          if [[ -z "$patch_rev" ]]; then
+            if [[ -n "$existing" ]]; then
+              prev="${existing##*.}"
+              patch_rev=$((prev + 1))
+            else
+              patch_rev=1
+            fi
+          fi
+          [[ "$patch_rev" =~ ^[0-9]+$ ]] || { echo "::error::Invalid patch_revision '$patch_rev'"; exit 1; }
+
+          stamp_ver="${base_ver}.${patch_rev}"
+          rel_tag="v${base_ver}-dc8.${patch_rev}"
+
+          echo "Building upstream=$resolved_ref base=$base_ver stamp=$stamp_ver tag=$rel_tag min_avalonia=$min_av publish=$pub"
+          {
+            echo "should_build=true"
+            echo "upstream_ref=$resolved_ref"
+            echo "base_version=$base_ver"
+            echo "stamp_version=$stamp_ver"
+            echo "release_tag=$rel_tag"
+            echo "min_avalonia_version=$min_av"
+            echo "publish_release=$pub"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Windows x64 (NativeAOT + Inno Setup)
+    needs: [resolve]
+    if: needs.resolve.outputs.should_build == 'true'
     runs-on: windows-latest
+    outputs:
+      upstream_desc: ${{ steps.checkout_upstream.outputs.upstream_desc }}
     steps:
       - name: Checkout fork (workflow and patch files)
         uses: actions/checkout@v4
         with:
           path: fork
 
-      - name: Resolve target upstream ref and version
-        id: resolve
+      - name: Checkout target upstream source
+        id: checkout_upstream
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $requested = '${{ inputs.upstream_ref }}'.Trim()
-          if ([string]::IsNullOrWhiteSpace($requested)) { $requested = 'latest-release' }
-          $patchRev = '${{ inputs.patch_revision }}'.Trim()
-          if ($patchRev -notmatch '^\d+$') { throw "patch_revision must be a non-negative integer, got '$patchRev'." }
-
-          if ($requested -eq 'fork-head') {
+          $ref = '${{ needs.resolve.outputs.upstream_ref }}'
+          if ($ref -eq 'fork-head') {
             $sourceDir = (Resolve-Path "fork").Path
-            $tagRaw = (gh release list --repo Devolutions/UniGetUI --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName').Trim()
-            $baseThree = ($tagRaw -replace '^[vV]', '') -replace '-.*$', ''
-            $stampVersion = "$baseThree.$patchRev"
-            $releaseTag = "v$baseThree-dc8.$patchRev"
-            $upstreamRef = "fork-head ($(git -C fork rev-parse --short HEAD))"
+            $desc = "fork-head ($(git -C fork rev-parse --short HEAD))"
           } else {
-            if ($requested -eq 'latest-release') {
-              $resolvedRef = (gh release list --repo Devolutions/UniGetUI --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName').Trim()
-              if ([string]::IsNullOrWhiteSpace($resolvedRef)) { throw "Could not resolve latest release from Devolutions/UniGetUI." }
-            } else {
-              $resolvedRef = $requested
-            }
-
-            Write-Host "Checking out Devolutions/UniGetUI @ $resolvedRef..."
             $sourceDir = Join-Path $PWD "upstream-src"
-            git clone --depth 1 --branch $resolvedRef https://github.com/Devolutions/UniGetUI.git $sourceDir
+            git clone --depth 1 --branch $ref https://github.com/Devolutions/UniGetUI.git $sourceDir
             if ($LASTEXITCODE -ne 0) {
-              # Fall back to cloning default branch and fetching commit SHA
               git clone --depth 1 https://github.com/Devolutions/UniGetUI.git $sourceDir
-              git -C $sourceDir fetch --depth 1 origin $resolvedRef
-              git -C $sourceDir checkout $resolvedRef
+              git -C $sourceDir fetch --depth 1 origin $ref
+              git -C $sourceDir checkout $ref
             }
-
-            if ($resolvedRef -match '^[vV]?(\d+\.\d+\.\d+)') {
-              $baseThree = $Matches[1]
-            } else {
-              $coreData = Get-Content (Join-Path $sourceDir "src/UniGetUI.Core.Data/CoreData.cs") -Raw
-              if ($coreData -match 'VersionName\s*=\s*"(\d+\.\d+\.\d+)') {
-                $baseThree = $Matches[1]
-              } else {
-                $baseThree = "2027.1.0"
-              }
-            }
-            $stampVersion = "$baseThree.$patchRev"
-            $releaseTag = "v$baseThree-dc8.$patchRev"
-            $upstreamRef = "$resolvedRef ($(git -C $sourceDir rev-parse --short HEAD))"
+            $desc = "$ref ($(git -C $sourceDir rev-parse --short HEAD))"
           }
-
-          Write-Host "source_dir=$sourceDir"
-          Write-Host "upstream_ref=$upstreamRef"
-          Write-Host "stamp_version=$stampVersion"
-          Write-Host "release_tag=$releaseTag"
-
           echo "source_dir=$sourceDir" >> $env:GITHUB_OUTPUT
-          echo "upstream_ref=$upstreamRef" >> $env:GITHUB_OUTPUT
-          echo "stamp_version=$stampVersion" >> $env:GITHUB_OUTPUT
-          echo "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
+          echo "upstream_desc=$desc" >> $env:GITHUB_OUTPUT
 
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
         with:
-          global-json-file: ${{ steps.resolve.outputs.source_dir }}/global.json
+          global-json-file: ${{ steps.checkout_upstream.outputs.source_dir }}/global.json
 
       - name: Install Inno Setup
         shell: pwsh
@@ -117,17 +190,17 @@ jobs:
         shell: pwsh
         run: |
           & (Join-Path $PWD "fork/scripts/build-patched-windows.ps1") `
-            -SourceDir '${{ steps.resolve.outputs.source_dir }}' `
+            -SourceDir '${{ steps.checkout_upstream.outputs.source_dir }}' `
             -PatchFile (Join-Path $PWD "fork/patches/avalonia-dc8.patch") `
-            -StampVersion '${{ steps.resolve.outputs.stamp_version }}' `
-            -MinAvaloniaVersion '${{ inputs.min_avalonia_version }}' `
+            -StampVersion '${{ needs.resolve.outputs.stamp_version }}' `
+            -MinAvaloniaVersion '${{ needs.resolve.outputs.min_avalonia_version }}' `
             -Platform x64 `
             -OutputDir (Join-Path $PWD "release-out")
 
-      - name: Upload workflow artifacts
+      - name: Upload built release candidate
         uses: actions/upload-artifact@v4
         with:
-          name: unigetui-patched-${{ steps.resolve.outputs.stamp_version }}-win-x64
+          name: unigetui-patched-${{ needs.resolve.outputs.stamp_version }}-win-x64
           path: |
             release-out/UniGetUI.Installer.x64.exe
             release-out/index.json
@@ -135,45 +208,76 @@ jobs:
             release-out/*.png
             fork/patches/avalonia-dc8.patch
 
+  test-and-publish:
+    name: Test self-update & publish release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout fork (test script and patch)
+        uses: actions/checkout@v4
+        with:
+          path: fork
+
+      - name: Download built release candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: unigetui-patched-${{ needs.resolve.outputs.stamp_version }}-win-x64
+          path: staged
+
+      - name: Flatten release-out directory for feed test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force feed-stage | Out-Null
+          Get-ChildItem -Path staged -Recurse -File | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path feed-stage $_.Name) -Force
+          }
+          Get-ChildItem feed-stage | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Test official-to-fork self-update through UniGetUI
+        shell: pwsh
+        run: |
+          & (Join-Path $PWD "fork/scripts/test-fork-self-update.ps1") `
+            -ReleaseDir (Join-Path $PWD "feed-stage") `
+            -BaseVersion '${{ needs.resolve.outputs.base_version }}' `
+            -TargetVersion '${{ needs.resolve.outputs.stamp_version }}'
+
       - name: Publish GitHub Release
-        if: ${{ inputs.publish_release != false }}
+        if: needs.resolve.outputs.publish_release == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = '${{ steps.resolve.outputs.release_tag }}'
-          $ver = '${{ steps.resolve.outputs.stamp_version }}'
-          $upRef = '${{ steps.resolve.outputs.upstream_ref }}'
-          $minAv = '${{ inputs.min_avalonia_version }}'
+          $tag = '${{ needs.resolve.outputs.release_tag }}'
+          $ver = '${{ needs.resolve.outputs.stamp_version }}'
+          $base = '${{ needs.resolve.outputs.base_version }}'
+          $upDesc = '${{ needs.build.outputs.upstream_desc }}'
+          $minAv = '${{ needs.resolve.outputs.min_avalonia_version }}'
 
           $notes = @(
-            "Patched Windows x64 NativeAOT build of UniGetUI based on ``Devolutions/UniGetUI`` ($upRef)."
+            "Patched Windows x64 NativeAOT build of UniGetUI based on ``Devolutions/UniGetUI`` ($upDesc)."
             ""
             "### What is changed"
             "- Ensures Avalonia is at least ``$minAv`` (includes [AvaloniaUI/Avalonia#23220](https://github.com/AvaloniaUI/Avalonia/pull/23220))."
             "- Applies ``patches/avalonia-dc8.patch`` (Windows-only port of [dotnet-campus/Avalonia#8](https://github.com/dotnet-campus/Avalonia/pull/8) + [#11](https://github.com/dotnet-campus/Avalonia/pull/11)) to ``Avalonia.Base`` so Skia/ANGLE/D3D11 GPU resources are released when UniGetUI hides to the tray."
+            "- Verified before publication by installing official ``v$base`` and updating it to ``$ver`` through UniGetUI's own ``Installer packages`` feed."
             "- Related issues: [Devolutions/UniGetUI#6084](https://github.com/Devolutions/UniGetUI/issues/6084), [AvaloniaUI/Avalonia#19122](https://github.com/AvaloniaUI/Avalonia/issues/19122)."
             ""
-            "### Install / custom UniGetUI feed"
-            "- **Direct install:** run ``UniGetUI.Installer.x64.exe`` (unsigned Inno Setup build with the same ``AppId``; installs in place over ``C:\Program Files\UniGetUI``)."
-            "- **UniGetUI Installer packages feed:** this release includes ``index.json`` alongside ``UniGetUI.Installer.x64.exe``, so ``https://github.com/${{ github.repository }}/releases/latest/download/`` works as a ``pkgFeed`` in ``%ProgramData%\Devolutions\UniGetUI\SoftwareCatalog.json`` with ``""allowUnsignedPackages"": true``."
+            "### Update from inside UniGetUI"
+            "Run once in PowerShell as administrator, restart UniGetUI, then update **UniGetUI (fork)**:"
+            "``````powershell"
+            "irm https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/setup-unigetui.ps1 | iex"
+            "``````"
+            "Ignore ``Devolutions.UniGetUI`` in WinGet and turn off UniGetUI's built-in auto-updater in Settings so official releases do not overwrite your fork."
           ) -join "`n"
 
           $notesPath = Join-Path $PWD "release-notes.md"
           Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8NoBOM
 
-          # Collect release assets
-          $assets = @(
-            (Join-Path $PWD "release-out/UniGetUI.Installer.x64.exe"),
-            (Join-Path $PWD "release-out/index.json"),
-            (Join-Path $PWD "release-out/UniGetUI.x64.zip"),
-            (Join-Path $PWD "fork/patches/avalonia-dc8.patch")
-          )
-          Get-ChildItem -LiteralPath (Join-Path $PWD "release-out") -File |
-            Where-Object { $_.Extension -in @(".png", ".ico", ".jpg") } |
-            ForEach-Object { $assets += $_.FullName }
+          $assets = @(Get-ChildItem -LiteralPath (Join-Path $PWD "feed-stage") -File | ForEach-Object { $_.FullName })
 
-          # Update existing release if tag already exists, else create new release
           $ErrorActionPreference = 'Continue'
           gh release view $tag --repo ${{ github.repository }} *> $null
           $exists = ($LASTEXITCODE -eq 0)
