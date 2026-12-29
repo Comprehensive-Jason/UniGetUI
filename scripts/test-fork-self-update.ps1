@@ -44,8 +44,33 @@ function Wait-Until([int]$Seconds, [scriptblock]$Condition) {
 $installDir = Join-Path $env:ProgramFiles 'UniGetUI'
 $uniGetExe  = Join-Path $installDir 'UniGetUI.exe'
 $unigetCli  = Join-Path $installDir 'uniget.exe'
-$uninstallReg = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{889610CC-4337-4BDB-AC3B-4F21806C0BDE}_is1'
+$uninstallRegPaths = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{889610CC-4337-4BDB-AC3B-4F21806C0BDE}_is1',
+    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{889610CC-4337-4BDB-AC3B-4F21806C0BDE}_is1',
+    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{889610CC-4337-4BDB-AC3B-4F21806C0BDE}_is1'
+)
 $sessionLog = Join-Path $env:TEMP 'UniGetUI\session.log'
+
+function Get-InstalledDisplayVersion {
+    foreach ($p in $uninstallRegPaths) {
+        $v = (Get-ItemProperty -Path $p -ErrorAction SilentlyContinue).DisplayVersion
+        if (-not [string]::IsNullOrWhiteSpace($v)) { return $v }
+    }
+    return ''
+}
+
+function Wait-ForIpcReady([int]$Seconds = 180) {
+    return Wait-Until $Seconds {
+        $raw = (& $unigetCli status 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $st = $raw | ConvertFrom-Json -ErrorAction Stop
+        if ($st.running -ne $true) { return $false }
+        $appRaw = (& $unigetCli app status 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $app = $appRaw | ConvertFrom-Json -ErrorAction Stop
+        return ($app.status -eq 'success')
+    }
+}
 
 # Verify release dir has required assets
 foreach ($req in @('index.json', 'UniGetUI.Installer.x64.exe')) {
@@ -148,10 +173,7 @@ try {
     Step 'Start official UniGetUI --headless and check for fork update'
     if (Test-Path $sessionLog) { Remove-Item $sessionLog -Force -ErrorAction SilentlyContinue }
     $oldProc = Start-Process -FilePath $uniGetExe -ArgumentList '--headless' -PassThru
-    $ipcReady = Wait-Until 60 {
-        $out = & $unigetCli status 2>&1
-        $LASTEXITCODE -eq 0
-    }
+    $ipcReady = Wait-ForIpcReady 180
     Check 'official UniGetUI IPC is ready' $ipcReady "pid=$($oldProc.Id)"
 
     $sourcesOut = (& $unigetCli source list --manager installer 2>&1) -join "`n"
@@ -181,7 +203,7 @@ try {
     $newFileVer = if (Test-Path $uniGetExe) { (Get-Item $uniGetExe).VersionInfo.FileVersion } else { 'missing' }
     Check 'installed UniGetUI.exe upgraded to target version' ($newFileVer -eq $TargetVersion) "got=$newFileVer expected=$TargetVersion"
 
-    $regVer = (Get-ItemProperty -Path $uninstallReg -ErrorAction SilentlyContinue).DisplayVersion
+    $regVer = Get-InstalledDisplayVersion
     Check 'Apps & Features DisplayVersion upgraded' ($regVer -eq $TargetVersion) "got=$regVer expected=$TargetVersion"
 
     # Wait a few seconds to see whether post-install auto-started UniGetUI, then restart cleanly in --headless
@@ -195,10 +217,7 @@ try {
     Step 'Verify upgraded UniGetUI boots cleanly, passes integrity check, and reports 0 updates'
     if (Test-Path $sessionLog) { Remove-Item $sessionLog -Force -ErrorAction SilentlyContinue }
     $newProc = Start-Process -FilePath $uniGetExe -ArgumentList '--headless' -PassThru
-    $newIpcReady = Wait-Until 60 {
-        $out = & $unigetCli status 2>&1
-        $LASTEXITCODE -eq 0
-    }
+    $newIpcReady = Wait-ForIpcReady 180
     Check 'upgraded UniGetUI IPC is ready' $newIpcReady "pid=$($newProc.Id)"
 
     $logText = if (Test-Path $sessionLog) { Get-Content $sessionLog -Raw } else { '' }
@@ -223,6 +242,10 @@ try {
 }
 
 if ($failed.Count -gt 0) {
+    if (Test-Path $sessionLog) {
+        Write-Host "`n--- session.log tail ---" -ForegroundColor Yellow
+        Get-Content $sessionLog -Tail 30
+    }
     Write-Host "`nSELF-UPDATE TEST FAILED ($($failed.Count) check(s)):" -ForegroundColor Red
     $failed | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
     exit 1
