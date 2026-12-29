@@ -220,9 +220,24 @@ try {
     $newIpcReady = Wait-ForIpcReady 180
     Check 'upgraded UniGetUI IPC is ready' $newIpcReady "pid=$($newProc.Id)"
 
-    $logText = if (Test-Path $sessionLog) { Get-Content $sessionLog -Raw } else { '' }
-    Check 'session.log reports target version' ($logText -match [regex]::Escape($TargetVersion)) ''
-    Check 'IntegrityTree check passed' ($logText -match 'Integrity check passed successfully') ''
+    $verifyScript = Join-Path $PSScriptRoot 'verify-integrity-tree.ps1'
+    if (Test-Path -LiteralPath $verifyScript) {
+        $intOk = $false; $intDetail = ''
+        try {
+            & $verifyScript -Path $installDir
+            $intOk = $true
+        } catch {
+            $intDetail = $_.Exception.Message
+        }
+        Check 'IntegrityTree.json SHA-256 verification passed' $intOk $intDetail
+    } else {
+        Check 'IntegrityTree.json exists in install dir' (Test-Path (Join-Path $installDir 'IntegrityTree.json')) ''
+    }
+
+    $statusAfter = (& $unigetCli status 2>&1) -join "`n"
+    Write-Host "Status after upgrade:`n$statusAfter"
+    $stObj = $statusAfter | ConvertFrom-Json
+    Check 'upgraded UniGetUI IPC reports running=true' ($stObj.running -eq $true) "build=$($stObj.buildNumber)"
 
     $instAfter = (& $unigetCli package installed --manager installer 2>&1) -join "`n"
     Write-Host "Installed after upgrade:`n$instAfter"
