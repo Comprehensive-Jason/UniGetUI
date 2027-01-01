@@ -31,6 +31,11 @@ Check out the [Package Managers](#package-managers) section for more details!
 
 🔒 Found a security issue? Please report it via the [Devolutions security page](https://devolutions.net/security/)
 
+> [!NOTE]
+> **This is a fork.** Its [patched Windows builds](https://github.com/Comprehensive-Jason/UniGetUI/releases) are described in [PATCHED_BUILD.md](PATCHED_BUILD.md).
+>
+> **Updates that need administrator rights:** the patched build is unsigned, so UniGetUI's bundled elevator refuses it ("Parent process signature is not SignedAndTrusted: Unsigned"). To fix this, install gsudo with `winget install --id gerardog.gsudo --exact --source winget`, turn on "Use installed GSudo instead of UniGetUI Elevator" in UniGetUI's administrator settings, then quit UniGetUI from the tray and reopen it. gsudo doesn't check UniGetUI's signature, so only do this if you trust this build.
+
 ## Project stewardship
 
 UniGetUI was created by Martí Climent and is now maintained by Devolutions. The project remains free, open source, and MIT-licensed. Devolutions' stewardship brings long-term investment, structured governance, stronger security processes, and a roadmap for broader enterprise readiness while keeping UniGetUI standalone and community-driven.
