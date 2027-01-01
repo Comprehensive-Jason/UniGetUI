@@ -271,6 +271,9 @@ jobs:
             "irm https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/setup-unigetui.ps1 | iex"
             "``````"
             "Ignore ``Devolutions.UniGetUI`` in WinGet and turn off UniGetUI's built-in auto-updater in Settings so official releases do not overwrite your fork."
+            ""
+            "### Updates that need administrator rights"
+            "This build is unsigned, so UniGetUI's bundled elevator refuses it (""Parent process signature is not SignedAndTrusted: Unsigned""). To fix this, install gsudo with ``winget install --id gerardog.gsudo --exact --source winget``, turn on ""Use installed GSudo instead of UniGetUI Elevator"" in UniGetUI's administrator settings, then quit UniGetUI from the tray and reopen it. gsudo doesn't check UniGetUI's signature, so only do this if you trust this build."
           ) -join "`n"
 
           $notesPath = Join-Path $PWD "release-notes.md"
